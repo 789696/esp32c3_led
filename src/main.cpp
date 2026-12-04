@@ -192,48 +192,187 @@ void fillAll(CRGB color) {
 #define BREATH_FRAME_MS 20    // 50fps，256 灯珠一帧约 7.7ms
 #define BREATH_MIN_PEAK 32    // 颜色太暗时，呼吸期间按比例抬高整体峰值，保证各通道都看得出变化
 
-// ================= 未连接蓝牙时的等待动画 =================
-// 绿色雷达波：中心呼吸点 + 从中心向外扩散的光环，提示正在等待 App 连接
-#define BLE_WAIT_ANIM_PERIOD_MS 1800 // 一轮扩散的时长
-#define BLE_WAIT_ANIM_FRAME_MS 50    // 动画帧间隔（256 灯珠一帧约 7.7ms，留足 BLE 时间）
-#define BLE_WAIT_ANIM_LEVEL 20       // 雷达动画自身亮度 (0-255)，与滑块的全局亮度独立
+// ================= 未连接蓝牙时的等待动画：机载搜索雷达 =================
+// 模拟座舱雷达屏，提示正在等待 App 连接：
+//   · 一条扫描光束绕中心匀速旋转，光束后方拖着长渐隐的绿色尾迹
+//   · 几个固定目标点，光束扫过的瞬间点亮，之后按极坐标余晖慢慢熄灭
+//   · 矩阵外框作为雷达屏边界（量程环默认关闭：16x16 像素太少会糊成噪点）
+#define BLE_WAIT_SWEEP_PERIOD_MS 2600 // 扫描一圈的时长
+#define BLE_WAIT_FRAME_MS 20          // 50fps（256 灯珠一帧约 7.7ms，留足 BLE 时间）
+#define BLE_WAIT_TRAIL_DEG 90.0f      // 尾迹角度：越大拖得越长
+#define BLE_WAIT_BLIP_TRAIL_DEG 45.0f // 目标被扫过后的余晖角度
+#define BLE_WAIT_LEVEL 46             // 雷达自身亮度 (0-255)，与滑块的全局亮度独立
+#define BLE_WAIT_RING_LEVEL 14        // 量程环/外框亮度
+#define BLE_WAIT_SHOW_RINGS 0         // 1 = 显示两圈量程环，16x16 上容易糊，默认关闭
+
+#define RADAR_TRAIL_LUT 192 // 尾迹亮度表：配合线性插值，消除亮度台阶
+#define RADAR_BLIP_LUT 64
+#define RADAR_BLIP_COUNT 4
+
+// 极坐标查表：每个像素相对中心的极角与静态底图亮度，只在首帧计算一次
+static bool radarReady = false;
+static uint16_t radarAngle[LED_COUNT]; // 0~65535 代表 0~359.99°
+static uint8_t radarBase[LED_COUNT];   // 量程环/外框底图
+static uint8_t radarCenter[LED_COUNT]; // 中心光点标记
+static uint8_t radarTrailLut[RADAR_TRAIL_LUT];
+static uint8_t radarBlipLut[RADAR_BLIP_LUT];
+static int radarBlipIdx[RADAR_BLIP_COUNT];
+static uint16_t radarBlipAngle[RADAR_BLIP_COUNT];
+static uint8_t radarFrame[LED_COUNT]; // 本帧各像素的亮度
+
+/**
+ * @brief 把 0~359.99° 映射成 0~65535 的整圈角度
+ */
+static inline uint16_t degToAngle(float deg) {
+    while (deg < 0.0f) deg += 360.0f;
+    while (deg >= 360.0f) deg -= 360.0f;
+    return (uint16_t)(deg * (65536.0f / 360.0f));
+}
+
+/**
+ * @brief 在两个查表项之间线性插值，让渐变不出现量化台阶
+ */
+static inline uint8_t lutLerp(const uint8_t *lut, int size, float pos) {
+    if (pos <= 0.0f) return lut[0];
+    if (pos >= size - 1) return lut[size - 1];
+    int i = (int)pos;
+    float f = pos - i;
+    return (uint8_t)(lut[i] + (lut[i + 1] - lut[i]) * f + 0.5f);
+}
+
+void radarInit() {
+    if (radarReady) return;
+
+    const float cx = (MATRIX_WIDTH - 1) / 2.0f;
+    const float cy = (MATRIX_HEIGHT - 1) / 2.0f;
+    const float ringRadius[2] = {3.6f, 7.2f};
+
+    for (int y = 0; y < MATRIX_HEIGHT; y++) {
+        for (int x = 0; x < MATRIX_WIDTH; x++) {
+            int idx = matrixToIndex(x, y);
+            float dx = x - cx;
+            float dy = y - cy;
+            float dist = sqrtf(dx * dx + dy * dy);
+
+            // 极角：屏幕坐标 y 向下，这里用 dy 正向即可，视觉上顺/逆时针都自然
+            float ang = atan2f(dy, dx) * (180.0f / PI);
+            radarAngle[idx] = degToAngle(ang);
+
+            // 量程环：离环线越远越暗，环线约 1.1 像素宽，用连续衰减避免锯齿
+            // 16x16 上环线会断续成噪点，默认关闭（BLE_WAIT_SHOW_RINGS = 1 可打开）
+            float ring = 0.0f;
+            if (BLE_WAIT_SHOW_RINGS) {
+                for (int i = 0; i < 2; i++) {
+                    float d = fabsf(dist - ringRadius[i]);
+                    float k = 1.0f - d / 0.55f;
+                    if (k > 0.0f) {
+                        float weight = (i == 0) ? 1.0f : 0.6f; // 内圈亮、外圈淡
+                        if (k * weight > ring) ring = k * weight;
+                    }
+                }
+            }
+            // 矩阵外框：雷达屏的边界
+            if (x == 0 || y == 0 || x == MATRIX_WIDTH - 1 || y == MATRIX_HEIGHT - 1) {
+                if (ring < 0.55f) ring = 0.55f;
+            }
+            radarBase[idx] = (uint8_t)(ring * BLE_WAIT_RING_LEVEL + 0.5f);
+
+            // 中心光点：16x16 没有绝对中心，取右下那颗作为扫描原点
+            radarCenter[idx] = (x == MATRIX_WIDTH / 2 && y == MATRIX_HEIGHT / 2) ? 255 : 0;
+        }
+    }
+
+    // 尾迹亮度曲线：光束正下方最亮，向后按三次方衰减到 0
+    for (int i = 0; i < RADAR_TRAIL_LUT; i++) {
+        float t = (float)i / (RADAR_TRAIL_LUT - 1);
+        float v = 1.0f - t;
+        v = v * v * v;
+        radarTrailLut[i] = (uint8_t)(v * 255.0f + 0.5f);
+    }
+    // 目标余晖：衰减更快，扫过后一闪即逝
+    for (int i = 0; i < RADAR_BLIP_LUT; i++) {
+        float t = (float)i / (RADAR_BLIP_LUT - 1);
+        float v = (1.0f - t);
+        v = v * v * v;
+        radarBlipLut[i] = (uint8_t)(v * 255.0f + 0.5f);
+    }
+
+    // 固定的几个目标点（极坐标：距离中心多少像素、在多少度）
+    const float blipDist[RADAR_BLIP_COUNT] = {4.6f, 6.9f, 3.2f, 8.1f};
+    const float blipDeg[RADAR_BLIP_COUNT] = {32.0f, 141.0f, 236.0f, 305.0f};
+    for (int i = 0; i < RADAR_BLIP_COUNT; i++) {
+        float rad = blipDeg[i] * (PI / 180.0f);
+        int bx = (int)(cx + blipDist[i] * cosf(rad) + 0.5f);
+        int by = (int)(cy + blipDist[i] * sinf(rad) + 0.5f);
+        if (bx < 0) bx = 0;
+        if (bx > MATRIX_WIDTH - 1) bx = MATRIX_WIDTH - 1;
+        if (by < 0) by = 0;
+        if (by > MATRIX_HEIGHT - 1) by = MATRIX_HEIGHT - 1;
+        radarBlipIdx[i] = matrixToIndex(bx, by);
+        radarBlipAngle[i] = degToAngle(blipDeg[i]);
+    }
+
+    radarReady = true;
+}
 
 void showBleWaitingAnimation() {
     static unsigned long lastFrame = 0;
     unsigned long now = millis();
-    if (now - lastFrame < BLE_WAIT_ANIM_FRAME_MS) return;
+    if (now - lastFrame < BLE_WAIT_FRAME_MS) return;
     lastFrame = now;
+    radarInit();
 
-    // 0~1 的相位：光环半径随时间增大，同时逐渐变暗
-    float phase = (float)(now % BLE_WAIT_ANIM_PERIOD_MS) / BLE_WAIT_ANIM_PERIOD_MS;
-    float radius = phase * 11.0f;
-    float fade = 1.0f - phase;
+    // 扫描角：由时间直接换算，跨圈回绕时 65535→0 的无符号减法天然连续
+    uint16_t sweep = (uint16_t)(((uint32_t)(now % BLE_WAIT_SWEEP_PERIOD_MS) * 65536u) /
+                                BLE_WAIT_SWEEP_PERIOD_MS);
+    // 中心光点轻微呼吸，让静止时也有生气
+    float pulse = 0.55f + 0.45f * sinf(now * 0.0038f);
+
+    memset(radarFrame, 0, sizeof(radarFrame));
+
+    const float angleToDeg = 360.0f / 65536.0f;
+    for (int i = 0; i < LED_COUNT; i++) {
+        // 该像素落后扫描线多少度（0 = 正被光束照亮）
+        uint16_t delta = (uint16_t)(sweep - radarAngle[i]);
+        float deltaDeg = (float)delta * angleToDeg;
+
+        uint8_t level = radarBase[i]; // 底图：量程环 / 外框
+
+        if (deltaDeg < BLE_WAIT_TRAIL_DEG) {
+            float pos = deltaDeg * ((RADAR_TRAIL_LUT - 1) / BLE_WAIT_TRAIL_DEG);
+            uint8_t v = lutLerp(radarTrailLut, RADAR_TRAIL_LUT, pos);
+            uint8_t beam = (uint8_t)((uint16_t)v * BLE_WAIT_LEVEL / 255);
+            if (beam > level) level = beam;
+        }
+
+        if (radarCenter[i]) {
+            uint8_t center = (uint8_t)(BLE_WAIT_LEVEL * (0.9f + 0.6f * pulse));
+            if (center > level) level = center;
+        }
+
+        radarFrame[i] = level;
+    }
+
+    // 目标余晖：被光束扫过时点亮，随后按角度差平滑衰减
+    for (int b = 0; b < RADAR_BLIP_COUNT; b++) {
+        int idx = radarBlipIdx[b];
+        uint16_t delta = (uint16_t)(sweep - radarBlipAngle[b]);
+        float deltaDeg = (float)delta * angleToDeg;
+        if (deltaDeg >= BLE_WAIT_BLIP_TRAIL_DEG) continue;
+
+        float pos = deltaDeg * ((RADAR_BLIP_LUT - 1) / BLE_WAIT_BLIP_TRAIL_DEG);
+        uint8_t v = lutLerp(radarBlipLut, RADAR_BLIP_LUT, pos);
+        uint8_t blip = (uint8_t)((uint16_t)v * (BLE_WAIT_LEVEL + 18) / 255);
+        uint16_t sum = (uint16_t)radarFrame[idx] + blip;
+        radarFrame[idx] = (sum > 255) ? 255 : (uint8_t)sum;
+    }
 
     FastLED.clear();
-    for (int y = 0; y < MATRIX_HEIGHT; y++) {
-        for (int x = 0; x < MATRIX_WIDTH; x++) {
-            float dx = x - (MATRIX_WIDTH - 1) / 2.0f;
-            float dy = y - (MATRIX_HEIGHT - 1) / 2.0f;
-            float dist = sqrtf(dx * dx + dy * dy);
-
-            uint8_t r = 0, g = 0, b = 0;
-
-            // 中心呼吸点（2x2 像素）
-            if (dist < 0.9f) {
-                float pulse = 0.35f + 0.65f * (0.5f + 0.5f * sinf(now / 300.0f));
-                g = (uint8_t)((80 + 175 * pulse) * BLE_WAIT_ANIM_LEVEL / 255);
-            }
-
-            // 向外扩散的光环
-            float diff = fabsf(dist - radius);
-            if (diff < 1.0f) {
-                float k = (1.0f - diff) * fade;
-                uint8_t ringG = (uint8_t)(k * BLE_WAIT_ANIM_LEVEL);
-                if (ringG > g) g = ringG;
-            }
-
-            if (g || b) leds[matrixToIndex(x, y)] = CRGB(r, g, b);
-        }
+    for (int i = 0; i < LED_COUNT; i++) {
+        uint8_t level = radarFrame[i];
+        if (!level) continue;
+        // 雷达磷光的绿色调，带一点青，避免单纯纯绿显得刺眼
+        leds[i] = CRGB(level / 8, level, level / 12);
     }
     FastLED.show();
 }
